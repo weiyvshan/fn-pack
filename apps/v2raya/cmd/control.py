@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Metadata-resident, unprivileged fnOS lifecycle for v2rayA 2.5.13."""
+from contextlib import closing
 import fcntl
 import grp
 import http.client
@@ -9,11 +10,14 @@ from pathlib import Path
 import pwd
 import re
 import shlex
+import shutil
 import signal
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 PYTHON = '/var/apps/python312/target/bin/python3.12'
@@ -21,6 +25,8 @@ PORT = 2017
 VERSION = '2.5.13'
 PROC = Path('/proc')
 MARKER = 'fnos-initialized.json'
+DATABASE = 'v2raya.db'
+JWT_KEY = 'system:jwtSecret'  # v2rayA 2.5.13 system_config key
 PHASES = {'start', 'stop', 'status', 'install_init', 'install_callback',
           'upgrade_init', 'upgrade_callback', 'uninstall_init',
           'uninstall_callback', 'config_init', 'config_callback'}
@@ -236,13 +242,30 @@ def health(sock=None, accounts=True):
 
 
 def credentials():
-    username = os.environ.get('wizard_v2raya_username', '')
-    password = os.environ.get('wizard_v2raya_password', '')
+    return validate_credentials(os.environ.get('wizard_v2raya_username', ''),
+                                os.environ.get('wizard_v2raya_password', ''))
+
+
+def validate_credentials(username, password):
     if not re.fullmatch(r'[A-Za-z0-9_.@-]{3,64}', username):
         raise RuntimeError('administrator username must contain 3-64 safe ASCII characters')
     if not 12 <= len(password.encode('utf-8')) <= 32 or any(ord(c) < 32 or ord(c) == 127 for c in password):
         raise RuntimeError('administrator password must contain 12-32 UTF-8 bytes without controls')
     return {'username': username, 'password': password}
+
+
+def reset_credentials():
+    enabled = os.environ.get('wizard_v2raya_reset', '')
+    username, password, confirmation = (os.environ.get('wizard_v2raya_reset_' + field, '')
+                                        for field in ('username', 'password', 'confirm'))
+    if enabled in ('', 'false') and not (username or password or confirmation):
+        return None
+    if enabled != 'true':
+        raise RuntimeError('explicit administrator reset confirmation required')
+    secret = validate_credentials(username, password)
+    if password != confirmation:
+        raise RuntimeError('new administrator passwords do not match')
+    return secret
 
 
 def initialized(etc):
@@ -253,7 +276,7 @@ def initialized(etc):
         info = marker.stat()
         if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600 or not stat.S_ISREG(info.st_mode):
             raise RuntimeError('initialization marker permissions invalid')
-        database = etc / 'v2raya.db'
+        database = etc / DATABASE
         if marker.read_text() != '{"schema":1,"application":"v2raya"}\n' or database.is_symlink() or not database.is_file():
             raise RuntimeError('initialization marker or database invalid')
         return True
@@ -272,6 +295,13 @@ def preflight(root):
         with p.open('rb') as stream:
             if not stream.read(1):
                 raise RuntimeError('empty native asset')
+
+
+def account_token(route, secret, sock):
+    token = api(route, 'POST', secret, sock=sock).get('token')
+    if not isinstance(token, str) or not token:
+        raise RuntimeError('administrator login verification failed')
+    return token
 
 
 def spawn(root, etc, var, sock=None):
@@ -305,10 +335,12 @@ def ready(child, root, etc, uid, gid, sock=None, accounts=True):
     raise RuntimeError('API readiness timeout; inspect private application log')
 
 
-def prepare(root, etc, var, state, uid, gid, sock):
+def prepare(root, etc, var, state, uid, gid, sock, *, new_account=None, verify_login=None):
     preflight(root)
     exists = initialized(etc)
-    secret = None if exists else credentials()
+    if exists and new_account is not None:
+        raise RuntimeError('new credentials require an empty bootstrap database')
+    secret = None if exists else (credentials() if new_account is None else new_account)
     if owned(root, etc, uid, gid, sock):
         raise RuntimeError('stop existing service before private initialization')
     if len(os.fsencode(sock)) >= 108:
@@ -320,14 +352,14 @@ def prepare(root, etc, var, state, uid, gid, sock):
         if api('account', sock=sock).get('hasAnyAccounts') is not exists:
             raise RuntimeError('unexpected account state; refusing initialization')
         if not exists:
-            token = api('account', 'POST', secret, sock=sock).get('token')
-            login = api('login', 'POST', secret, sock=sock).get('token')
-            if not isinstance(token, str) or not token or not isinstance(login, str) or not login:
-                raise RuntimeError('administrator login verification failed')
+            account_token('account', secret, sock)
+            login = account_token('login', secret, sock)
             api('setting', 'PUT', DEFAULTS, token=login, sock=sock)
             settings = api('setting', token=login, sock=sock)['setting']
             if any(settings.get(k) != v for k, v in DEFAULTS.items()):
                 raise RuntimeError('safe initial settings verification failed')
+        if verify_login is not None:
+            account_token('login', verify_login, sock)
         if api('account', sock=sock).get('hasAnyAccounts') is not True or not health(sock):
             raise RuntimeError('administrator verification failed')
         success = True
@@ -350,7 +382,7 @@ def prepare(root, etc, var, state, uid, gid, sock):
             os.fsync(output.fileno())
 
 
-def start(root, etc, var, state, uid, gid, sock):
+def start(root, etc, var, state, uid, gid, sock, *, verify_login=None):
     matches = owned(root, etc, uid, gid, sock)
     if matches:
         services = [s for s in matches.values() if s['kind'] == 'service']
@@ -359,7 +391,7 @@ def start(root, etc, var, state, uid, gid, sock):
         raise RuntimeError('existing service is not healthy; stop before retry')
     if listening():
         raise RuntimeError('port 2017 is occupied by an unverified listener')
-    prepare(root, etc, var, state, uid, gid, sock)
+    prepare(root, etc, var, state, uid, gid, sock, verify_login=verify_login)
     child = spawn(root, etc, var)
     try:
         ready(child, root, etc, uid, gid)
@@ -375,14 +407,121 @@ def start(root, etc, var, state, uid, gid, sock):
         raise
 
 
+def reset_db(folder, mode):
+    database = folder / DATABASE
+    for suffix in ('', '-wal', '-shm', '-journal'):
+        try:
+            info = (folder / (DATABASE + suffix)).lstat()
+        except FileNotFoundError:
+            if suffix or mode == 'rwc':
+                continue
+            raise
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+            raise RuntimeError('invalid administrator reset database file')
+    return closing(sqlite3.connect(database.as_uri() + '?mode=' + mode, uri=True, timeout=5))
+
+
+def auth_rows(db):
+    # The pinned upstream uses system_config, including legacy bare usernames.
+    rows = {}
+    for key, raw in db.execute("SELECT key, value FROM system_config WHERE key = ? "
+                               "OR key LIKE 'accounts:%' OR instr(key, ':') = 0", (JWT_KEY,)):
+        if key == JWT_KEY or key.lower().startswith('accounts:'):
+            rows[key] = raw
+        else:
+            try:
+                value = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(value, str) and (re.fullmatch(r'[a-fA-F0-9]{32}', value) or
+                                            value.startswith(('$2a$', '$2b$', '$2y$'))):
+                rows[key] = raw
+    return rows
+
+
+def replace_auth(db, old, new):
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        if auth_rows(db) != old:
+            raise RuntimeError('administrator records changed during reset')
+        db.executemany('DELETE FROM system_config WHERE key = ?', ((key,) for key in old))
+        db.executemany('INSERT INTO system_config (key, value) VALUES (?, ?)', new.items())
+
+
+def reset_admin(root, etc, var, state, uid, gid, sock, secret):
+    if not initialized(etc):
+        raise RuntimeError('administrator reset requires initialized v2rayA data')
+    preflight(root)
+    # Generate and verify credentials against a fresh database. The live database
+    # never enters an account-free state, even if the hook is interrupted.
+    workspace = Path(tempfile.mkdtemp(prefix='.v2raya-reset-', dir=etc.parent))
+    backup = workspace / 'backup'
+    stage = workspace / 'stage'
+    retain = False
+    was_running = False
+    stopped = False
+    changed = False
+    try:
+        stage.mkdir(mode=0o700)
+        backup.mkdir(mode=0o700)
+        was_running = any(p['kind'] == 'service' for p in owned(root, etc, uid, gid, sock).values())
+        stop(root, etc, state, uid, gid, sock, check_port=False)
+        stopped = True
+        if listening():
+            raise RuntimeError('port 2017 is occupied by an unverified listener')
+        prepare(root, stage, var, workspace, uid, gid, sock, new_account=secret)
+        with reset_db(stage, 'ro') as staged:
+            new = auth_rows(staged)
+        account_key = 'accounts:' + secret['username']
+        signing_key = json.loads(new.get(JWT_KEY, 'null'))
+        if (set(new) != {account_key, JWT_KEY} or not isinstance(signing_key, str) or
+                not re.fullmatch(r'[a-f0-9]{64}', signing_key)):
+            raise RuntimeError('unexpected administrator reset database schema or contents')
+        with reset_db(etc, 'rw') as live, reset_db(backup, 'rwc') as snapshot_db:
+            live.backup(snapshot_db, pages=0)
+            old = auth_rows(snapshot_db)
+            if new[JWT_KEY] == old.get(JWT_KEY):
+                raise RuntimeError('administrator reset did not rotate sessions')
+            retain = True
+            replace_auth(live, old, new)
+            changed = True
+        if was_running:
+            start(root, etc, var, state, uid, gid, sock, verify_login=secret)
+        else:
+            prepare(root, etc, var, state, uid, gid, sock, verify_login=secret)
+        retain = False
+    except BaseException:
+        if stopped:
+            try:
+                if changed:
+                    stop(root, etc, state, uid, gid, sock, check_port=False)
+                    with reset_db(etc, 'rw') as live:
+                        replace_auth(live, new, old)
+                if was_running:
+                    start(root, etc, var, state, uid, gid, sock)
+                retain = False
+            except Exception:
+                retain = True
+                raise RuntimeError('administrator reset recovery failed; private workspace retained: ' + workspace.name) from None
+        raise
+    finally:
+        if not retain:
+            # If a private bootstrap could not be cleaned up, keep its data for diagnosis.
+            if owned(root, stage, uid, gid, sock):
+                print('v2rayA private bootstrap workspace retained: ' + workspace.name, file=sys.stderr)
+            else:
+                shutil.rmtree(workspace)
+
+
 def main():
     os.umask(0o077)
     uid, gid = identity()
     phase = sys.argv[1] if len(sys.argv) == 2 else ''
     if phase not in PHASES:
         raise RuntimeError('unsupported lifecycle action')
-    if phase in ('install_init', 'config_init', 'uninstall_callback'):
-        # Pre-install and post-removal do not rely on target availability.
+    secret = reset_credentials() if phase in ('config_init', 'config_callback') else None
+    if phase in ('install_init', 'config_init', 'uninstall_callback') or (phase == 'config_callback' and secret is None):
+        # Validation and no-op phases do not need runtime paths or a service restart.
         return 0
     root, var = path('TRIM_APPDEST'), path('TRIM_PKGVAR')
     etc = private_dir(path('TRIM_PKGETC') / 'v2raya')
@@ -396,8 +535,10 @@ def main():
         elif phase == 'upgrade_callback':
             stop(root, etc, state, uid, gid, sock)
             prepare(root, etc, var, state, uid, gid, sock)
-        elif phase in ('install_callback', 'config_callback'):
+        elif phase == 'install_callback':
             prepare(root, etc, var, state, uid, gid, sock)
+        elif phase == 'config_callback':
+            reset_admin(root, etc, var, state, uid, gid, sock, secret)
         elif phase == 'start':
             start(root, etc, var, state, uid, gid, sock)
         elif phase == 'status':

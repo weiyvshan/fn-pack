@@ -1,0 +1,43 @@
+[
+  {
+    "stepTitle": "重置 v2rayA 管理员",
+    "items": [
+      {
+        "type": "switch",
+        "field": "wizard_v2raya_reset",
+        "label": "重置 v2rayA 管理员",
+        "initValue": "false",
+        "tip": "默认关闭。不需要重置时，请保持关闭并留空以下三项。"
+      },
+      {
+        "type": "text",
+        "field": "wizard_v2raya_reset_username",
+        "label": "新管理员账号",
+        "initValue": "",
+        "required": false,
+        "pattern": "^$|^[A-Za-z0-9_.@-]{3,64}$",
+        "tip": "开启重置后必填；使用 3–64 个英文字母、数字或符号 _ . @ -。"
+      },
+      {
+        "type": "password",
+        "field": "wizard_v2raya_reset_password",
+        "label": "新管理员密码（12–32 UTF-8 字节）",
+        "initValue": "",
+        "required": false,
+        "tip": "开启重置后必填。后端按 UTF-8 字节校验（中文字符通常占 3 字节）；请勿复用 fnOS 密码。"
+      },
+      {
+        "type": "password",
+        "field": "wizard_v2raya_reset_confirm",
+        "label": "确认新管理员密码",
+        "initValue": "",
+        "required": false,
+        "tip": "开启重置后必填；请再次输入相同密码。"
+      },
+      {
+        "type": "tips",
+        "helpText": "仅通过飞牛应用中心重置 v2rayA 管理员。重置成功后原账号凭据和旧会话失效，订阅、节点和设置保留；若应用正在运行，重置会临时停服并重启。未开启重置时填写任何凭据，保存会被拒绝。"
+      }
+    ]
+  }
+]

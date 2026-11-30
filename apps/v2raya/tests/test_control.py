@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -184,6 +185,84 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(calls, [('account', 'GET'), ('account', 'GET')])
 
 
+    def test_config_requires_explicit_intent_and_matching_password(self):
+        env = {'wizard_v2raya_reset_username': 'new-admin', 'wizard_v2raya_reset_password': 'z' * 12,
+               'wizard_v2raya_reset_confirm': 'z' * 12}
+        for options, result in (({}, None), ({'wizard_v2raya_reset': 'false'}, None),
+                                (dict(env, wizard_v2raya_reset='true'), {'username': 'new-admin', 'password': 'z' * 12})):
+            with patch.dict(os.environ, options, clear=True):
+                self.assertEqual(c.reset_credentials(), result)
+        for invalid in (env, dict(env, wizard_v2raya_reset='false'),
+                        dict(env, wizard_v2raya_reset='true', wizard_v2raya_reset_confirm='not-same')):
+            with patch.dict(os.environ, invalid, clear=True), patch.object(c, 'identity', return_value=(123, 456)), patch.object(c, 'path') as paths:
+                for phase in ('config_init', 'config_callback'):
+                    with patch.object(sys, 'argv', ['control.py', phase]), self.assertRaises(RuntimeError):
+                        c.main()
+                paths.assert_not_called()
+        with patch.dict(os.environ, {}, clear=True), patch.object(c, 'identity', return_value=(123, 456)), patch.object(sys, 'argv', ['control.py', 'config_callback']), patch.object(c, 'path') as paths:
+            self.assertEqual(c.main(), 0)
+            paths.assert_not_called()
+
+    def test_reset_updates_only_auth_and_rolls_back_on_failure(self):
+        secret = {'username': 'new-admin', 'password': 'z' * 12}
+        old = {'accounts:old': json.dumps('$2a$old-hash'), 'legacy': json.dumps('ab' * 16),
+               c.JWT_KEY: json.dumps('0' * 64)}
+        config = {'system:setting': '{"portSharing":true}', 'unrelated': json.dumps('keep me')}
+        new = {'accounts:new-admin': json.dumps('$2a$new-hash'), c.JWT_KEY: json.dumps('1' * 64)}
+        marker = self.etc / c.MARKER
+        marker.write_text('{"schema":1,"application":"v2raya"}\n')
+        marker.chmod(0o600)
+        args = (self.root, self.etc, self.base, self.base, os.geteuid(), os.getegid(), self.base / 'socket')
+
+        def seed(folder, rows):
+            with c.reset_db(folder, 'rwc') as db, db:
+                db.execute('CREATE TABLE IF NOT EXISTS system_config (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+                db.execute('DELETE FROM system_config')
+                db.executemany('INSERT INTO system_config VALUES (?, ?)', rows.items())
+
+        def bootstrap(root, folder, *args, new_account=None, verify_login=None):
+            self.assertEqual(new_account or verify_login, secret)
+            if new_account is not None:
+                self.assertNotEqual(folder, self.etc)
+                seed(folder, new)
+            else:
+                self.assertEqual(folder, self.etc)
+
+        for running, fails in ((False, False), (True, False), (True, True)):
+            with self.subTest(running=running, fails=fails):
+                seed(self.etc, old | config)
+                processes = {123: {'kind': 'service'}} if running else {}
+                def restart(*args, verify_login=None):
+                    if fails and verify_login is not None:
+                        raise RuntimeError('restart failed')
+                with patch.object(c, 'preflight'), patch.object(c, 'prepare', side_effect=bootstrap), patch.object(c, 'stop'), patch.object(c, 'listening', return_value=False), patch.object(c, 'owned', side_effect=lambda root, folder, *args: processes if folder == self.etc else {}), patch.object(c, 'start', side_effect=restart) as start:
+                    if fails:
+                        with self.assertRaisesRegex(RuntimeError, 'restart failed'):
+                            c.reset_admin(*args, secret)
+                        self.assertEqual(start.call_count, 2)
+                        self.assertFalse(start.call_args.kwargs)
+                    else:
+                        c.reset_admin(*args, secret)
+                        self.assertEqual(start.call_count, int(running))
+                with c.reset_db(self.etc, 'ro') as db:
+                    self.assertEqual(dict(db.execute('SELECT key, value FROM system_config')), config | (old if fails else new))
+                self.assertTrue(marker.is_file())
+                self.assertEqual(list(self.base.glob('.v2raya-reset-*')), [])
+
+    def test_reset_refuses_linked_db_and_rolls_back_conflicting_write(self):
+        with c.reset_db(self.etc, 'rwc') as db, db:
+            db.execute('CREATE TABLE system_config (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+            db.execute('INSERT INTO system_config VALUES (?, ?)', (c.JWT_KEY, 'old'))
+        with c.reset_db(self.etc, 'rw') as db:
+            with self.assertRaisesRegex(RuntimeError, 'changed during reset'):
+                c.replace_auth(db, {c.JWT_KEY: 'unexpected'}, {c.JWT_KEY: 'new'})
+            self.assertEqual(c.auth_rows(db), {c.JWT_KEY: 'old'})
+        sidecar = self.etc / (c.DATABASE + '-wal')
+        sidecar.symlink_to(self.etc / c.DATABASE)
+        with self.assertRaisesRegex(RuntimeError, 'invalid administrator reset database file'):
+            c.reset_db(self.etc, 'rw')
+
+
 @unittest.skipUnless(os.environ.get('V2RAYA_SMOKE_ROOT'), 'set V2RAYA_SMOKE_ROOT for verified native smoke')
 class NativeSmoke(unittest.TestCase):
     def test_fresh_reinstall_upgrade_missing_pid_and_cold_start(self):
@@ -240,7 +319,38 @@ class NativeSmoke(unittest.TestCase):
                     self.assertEqual(phase('upgrade_callback'), 0)
                     self.assertEqual(phase('install_callback'), 0)
                     self.assertEqual(phase('start'), 0)
-                    self.assertTrue(c.api('login', 'POST', {'username': env['wizard_v2raya_username'], 'password': env['wizard_v2raya_password']})['token'])
+                    previous = {'username': env['wizard_v2raya_username'], 'password': env['wizard_v2raya_password']}
+                    old_token = c.api('login', 'POST', previous)['token']
+                    updated = {'username': previous['username'], 'password': 'z' * 20}
+                    etc = marker.parent
+                    self.assertEqual(phase('stop'), 0)
+                    with c.reset_db(etc, 'rw') as db, db:
+                        db.execute('INSERT INTO subscriptions (address) VALUES (?)', ('https://example.invalid/subscription',))
+                        db.execute('INSERT INTO servers (address, port) VALUES (?, ?)', ('example.invalid', 443))
+                    self.assertEqual(phase('start'), 0)
+                    reset_env = {'wizard_v2raya_reset': 'true', 'wizard_v2raya_reset_username': updated['username'],
+                                 'wizard_v2raya_reset_password': updated['password'], 'wizard_v2raya_reset_confirm': updated['password']}
+                    with patch.dict(os.environ, reset_env):
+                        self.assertEqual(phase('config_init'), 0)
+                        self.assertEqual(phase('config_callback'), 0)
+                    self.assertEqual(phase('status'), 0)
+                    with self.assertRaises(RuntimeError):
+                        c.api('login', 'POST', previous)
+                    with self.assertRaises(RuntimeError):
+                        c.api('setting', token=old_token)
+                    new_token = c.api('login', 'POST', updated)['token']
+                    self.assertEqual(c.api('setting', token=new_token)['setting'], settings)
+                    self.assertEqual(phase('stop'), 0)
+                    updated['password'] = 'another-smoke-password'
+                    with patch.dict(os.environ, dict(reset_env, wizard_v2raya_reset_password=updated['password'],
+                                                     wizard_v2raya_reset_confirm=updated['password'])):
+                        self.assertEqual(phase('config_callback'), 0)
+                    self.assertEqual(phase('status'), 3)
+                    with c.reset_db(etc, 'ro') as db:
+                        self.assertEqual(db.execute('SELECT address FROM subscriptions').fetchall(), [('https://example.invalid/subscription',)])
+                        self.assertEqual(db.execute('SELECT address, port FROM servers').fetchall(), [('example.invalid', 443)])
+                    self.assertEqual(phase('start'), 0)
+                    self.assertTrue(c.api('login', 'POST', updated)['token'])
                     self.assertEqual(phase('uninstall_init'), 0)
                     self.assertTrue(marker.is_file())
                     self.assertEqual(phase('uninstall_callback'), 0)
